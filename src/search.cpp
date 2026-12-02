@@ -1892,12 +1892,29 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             return mated_in(ss->ply);  // Plies to mate from the root
         }
 
-        // Only check for stalemate under specific conditions
-        Color us = pos.side_to_move();
-        if (!(pawn_single_push_bb(us, pos.pieces(us, PAWN)) & ~pos.pieces())
-            && !pos.non_pawn_material(us) && type_of(pos.captured_piece()) >= KNIGHT
-            && !MoveList<ALL>(pos).size())
-            bestValue = VALUE_DRAW;
+        // A stalemate requires that the side to move has no legal move.
+        // Test the king first: with the x-ray aware attack map this is cheap,
+        // and a safe king move rules the position out before any move list is
+        // generated. Otherwise every pseudo-legal move is checked for
+        // legality, which also covers pins, en passant and promotions. The
+        // move list alone is not enough here, because it is pseudo-legal.
+        const Color    us          = pos.side_to_move();
+        const Square   ksq         = pos.square<KING>(us);
+        const Bitboard kingTargets = Attacks::attacks_bb(KING, ksq) & ~pos.pieces(us);
+
+        if (!kingTargets || !(kingTargets & ~pos.threats_by(ALL_PIECES)))
+        {
+            bool hasLegalMove = false;
+            for (const Move m : MoveList<ALL>(pos))
+                if (pos.legal(m))
+                {
+                    hasLegalMove = true;
+                    break;
+                }
+
+            if (!hasLegalMove)
+                bestValue = VALUE_DRAW;
+        }
     }
 
     if (!is_decisive(bestValue) && bestValue > beta)
