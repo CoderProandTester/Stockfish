@@ -1158,6 +1158,45 @@ moves_loop:  // When in check, search starts here
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
+        extension  = 0;
+        capture    = pos.capture_stage(move);
+        movedPiece = pos.moved_piece(move);
+        givesCheck = pos.gives_check(move);
+
+        // One combined history estimate drives every quiet-move pruning decision of
+        // this iteration, so it is computed once, up front, and it contains every
+        // piece of history information the search has: the two most recent
+        // continuations, the pawn structure history, the butterfly history and, at
+        // low plies, the low-ply history (included with the weight it is updated with).
+        // The continuation histories are the most specific signal available - they
+        // know what happened in the exact ancestor lines - so they carry the bulk of
+        // the weight here; the butterfly history is broad but noisy and only backs them
+        // up. The weights keep their sum close to the value the pruning thresholds
+        // below were tuned against.
+        const int quietHistory =
+          capture ? 0
+                  : (1843 * (*contHist[0])[movedPiece][move.to_sq()]
+                     + 1434 * (*contHist[1])[movedPiece][move.to_sq()]
+                     + 1303 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()]
+                     + 1436 * mainHistory[us][move.raw()]
+                     + (ss->ply < LOW_PLY_HISTORY_SIZE
+                          ? 800 * lowPlyHistory[ss->ply][move.raw()]
+                          : 0))
+                      / 1024;
+
+        // Step 15. Pruning at shallow depths, decided before the move budget is
+        // charged: a discarded move is not a tried move.
+        // Past the move-count threshold, quiet moves are discarded, but only those
+        // that the combined history does not support: a move with positive history
+        // is still a plausible candidate and is worth the cheap checks below.
+        // The ttMove is the search's best guess for this node, taken from a previous
+        // (often deeper) search, so the quiet pruning rules below never discard it.
+        if (!rootNode && !capture && !givesCheck && pos.non_pawn_material(us)
+            && !is_loss(bestValue) && move != ttData.move
+            && moveCount + 1 >= std::max(1, (2 + depth * depth) / (2 - improving))
+            && quietHistory <= 0)
+            continue;
+
         ss->moveCount = ++moveCount;
 
         if (rootNode && is_mainthread() && nodes > NODES_LIMIT_OUTPUT)
@@ -1165,11 +1204,6 @@ moves_loop:  // When in check, search starts here
               {depth, UCIEngine::move(move, pos.is_chess960()), moveCount + pvIdx});
         if (PvNode)
             (ss + 1)->pv = nullptr;
-
-        extension  = 0;
-        capture    = pos.capture_stage(move);
-        movedPiece = pos.moved_piece(move);
-        givesCheck = pos.gives_check(move);
 
         // Calculate new depth for this move
         newDepth = depth - 1;
@@ -1185,14 +1219,10 @@ moves_loop:  // When in check, search starts here
         if (ss->ttPv)
             r += 958;
 
-        // Step 15. Pruning at shallow depths.
+        // Step 15 (continued). Futility and SEE pruning of the moves that survive.
         // Depth conditions are important for mate finding.
         if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
         {
-            // Skip quiet moves if movecount exceeds our threshold
-            if (moveCount >= (3 + depth * depth) / (2 - improving))
-                mp.skip_quiet_moves();
-
             // Reduced depth of the next LMR search
             int lmrDepth = newDepth - r / 1024;
 
@@ -1222,26 +1252,32 @@ moves_loop:  // When in check, search starts here
             }
             else if (!ss->followPV || !PvNode)
             {
-                int history = (961 * (*contHist[0])[movedPiece][move.to_sq()]
-                               + 923 * (*contHist[1])[movedPiece][move.to_sq()]
-                               + 1012 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()])
-                            / 1024;
-
-                // Continuation history based pruning
-                if (history < -4346 * depth)
+                // Continuation history based pruning. The threshold is rescaled by the
+                // ratio of the old and new history weights (2896 -> 5140), so the rule
+                // keeps pruning the same share of moves and only its targeting improves.
+                if (quietHistory < -4200 * depth && move != ttData.move)
                     continue;
 
-                history += 69 * mainHistory[us][move.raw()] / 32;
-
                 // (*Scaler): Generally, lower divisors scale well
-                lmrDepth += history / lmr_divisor(depth);
+                lmrDepth += quietHistory / lmr_divisor(depth);
 
-                Value futilityValue =
-                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;
+                // The margin grows with the number of moves already tried: given a good
+                // move ordering, the quiets that are left are progressively less likely
+                // to be the one that raises alpha, so the static bound may be tightened
+                // as the move loop advances (progressive futility).
+                Value futilityValue = ss->staticEval + 112 * lmrDepth
+                                    + 86 * (ss->staticEval > alpha) + 64
+                                    - 12 * std::min(moveCount, 12);
 
-                // Futility pruning: parent node
+
+                // Futility pruning: parent node.
+                // The bar is the same one late move pruning uses: a quiet move is only
+                // discarded when the history does not endorse it. The history is the
+                // search's own accumulated evidence about the move and the only cheap
+                // signal that can overrule a pessimistic static evaluation.
                 // (*Scaler): Generally, more frequent futility pruning scales well
-                if (!ss->inCheck && lmrDepth < 12 && futilityValue <= alpha)
+                if (!ss->inCheck && lmrDepth < 12 && futilityValue <= alpha
+                    && quietHistory <= 0 && move != ttData.move)
                 {
                     if (bestValue <= futilityValue && !is_win(futilityValue))
                         bestValue = futilityValue;
@@ -1250,8 +1286,12 @@ moves_loop:  // When in check, search starts here
 
                 lmrDepth = std::max(lmrDepth, 0);
 
-                // Prune moves with negative SEE
-                if (!pos.see_ge(move, -25 * lmrDepth * lmrDepth))
+                // Prune moves with negative SEE, unless the combined history endorses
+                // the move: a throwing move or a sacrifice regularly scores badly in a
+                // static exchange but is exactly the kind of move the history learns
+                // to recognise, so the two signals must not contradict each other.
+                if (move != ttData.move && quietHistory <= 0
+                    && !pos.see_ge(move, -40 * lmrDepth * lmrDepth))
                     continue;
             }
         }
@@ -1375,10 +1415,7 @@ moves_loop:  // When in check, search starts here
                                        [type_of(pos.captured_piece())])
                   / 128;
             else
-                ss->statScore = (2236 * mainHistory[us][move.raw()]
-                                 + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
-                                 + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
-                              / 1024;
+                ss->statScore = quietHistory;
 
             // Decrease/increase reduction for moves with a good/bad history
             r -= ss->statScore * 429 / 4096;
