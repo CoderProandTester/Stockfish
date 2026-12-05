@@ -1380,8 +1380,18 @@ moves_loop:  // When in check, search starts here
                                  + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
                               / 1024;
 
-            // Decrease/increase reduction for moves with a good/bad history
+            // Decrease/increase reduction for moves with a good/bad history.
+            // Quiet moves whose main and first continuation history agree on the sign
+            // are the reliably predicted ones, so they get a larger share of the
+            // influence and the disagreeing ones a smaller share
             r -= ss->statScore * 429 / 4096;
+
+            if (!capture)
+            {
+                const bool agree = (mainHistory[us][move.raw()] > 0)
+                                 == ((*contHist[0])[movedPiece][move.to_sq()] > 0);
+                r -= ss->statScore * 429 / 12288 * (agree ? 1 : -1);
+            }
 
             if (!capture && !is_decisive(alpha))
                 r += 3 * std::clamp(alpha - eval, -64, 96);
