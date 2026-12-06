@@ -1830,8 +1830,12 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         // Step 6. Pruning
         if (!is_loss(bestValue))
         {
+            // Keep the TT move of a regular search, even when it is quiet
+            const bool ttMove =
+              moveCount == 1 && move == ttData.move && ttData.depth > DEPTH_QS;
+
             // Futility pruning and moveCount pruning
-            if (!givesCheck && move.to_sq() != prevSq && !is_loss(futilityBase))
+            if (!ttMove && !givesCheck && move.to_sq() != prevSq && !is_loss(futilityBase))
             {
                 if (moveCount > 2)
                     continue;
@@ -1855,7 +1859,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             }
 
             // Skip non-captures
-            if (!capture)
+            if (!capture && !ttMove)
                 continue;
 
             // Do not search moves with bad enough SEE values
