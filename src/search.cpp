@@ -1135,6 +1135,34 @@ moves_loop:  // When in check, search starts here
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
+    // NNUE quiet move pruning: prune a quiet move when the NNUE eval of its
+    // successor is far below alpha. Successor evals are raw, so alpha is shifted
+    // into that frame by the correction history adjustment first.
+    const int correctionCp = correctionValue / 131072;
+
+    // The larger the correction, the less the raw network output is trusted
+    const int correctionDist = std::min(48, std::abs(correctionCp));
+
+    // Child evaluations available to this node, more where nodes are expensive
+    int           nnueProbes    = 0;
+    const int     nnueMaxProbes = 4 + (depth >= 5) + 2 * (depth >= 10);
+    constexpr int nnueMarginCap = 448;
+
+    // NNUE eval of the successor of quiet move m, from our point of view
+    auto nnueQuietChildEval = [&](Move m) {
+        assert(!pos.checkers());
+        assert(!pos.capture_stage(m));
+        assert(!pos.gives_check(m));
+
+        Dirties&    dirties = accumulatorStack.push(pos);
+        pos.do_move(m, false, dirties);
+        // A drawn successor is worth exactly a draw, whatever the network says
+        const Value v = pos.is_draw(ss->ply + 1) ? VALUE_DRAW : -evaluate(pos);
+        pos.undo_move(m);
+        accumulatorStack.pop();
+
+        return v;
+    };
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
                   &sharedHistory, ss->ply);
@@ -1253,6 +1281,29 @@ moves_loop:  // When in check, search starts here
                 // Prune moves with negative SEE
                 if (!pos.see_ge(move, -25 * lmrDepth * lmrDepth))
                     continue;
+
+                // Prune late quiet moves whose successor is far below alpha
+                if (!PvNode && nnueProbes < nnueMaxProbes && move != ttData.move
+                    && moveCount > 1 && lmrDepth <= 8 && !is_decisive(alpha))
+                {
+                    assert(!ss->inCheck);
+                    ++nnueProbes;
+                    assert(nnueProbes <= nnueMaxProbes);
+
+                    // Grows with the reduced depth, shrinks where a cutoff is likely
+                    const int margin =
+                      std::min(60 + 88 * std::min(lmrDepth, 8) + correctionDist
+                                 + 16 * std::min(int(depth), 8) - 32 * improving - 32 * cutNode
+                                 - 8 * std::min(moveCount, 8),
+                               nnueMarginCap);
+
+                    const Value bound =
+                      std::clamp(alpha - correctionCp - margin, VALUE_TB_LOSS_IN_MAX_PLY + 1,
+                                 VALUE_TB_WIN_IN_MAX_PLY - 1);
+
+                    if (nnueQuietChildEval(move) < bound)
+                        continue;
+                }
             }
         }
 
