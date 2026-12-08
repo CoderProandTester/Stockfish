@@ -1287,6 +1287,10 @@ moves_loop:  // When in check, search starts here
               ttData.value - (947 * depth + 970 * (ss->ttPv && !PvNode) * depth) / 1024;
             Depth singularDepth = newDepth / 2;
 
+            // From depth 12 up the verification spans enough of the tree for its
+            // verdict to be worth twice the depth, in either direction.
+            const int singularTrust = 1 + (depth >= 12);
+
             ss->excludedMove = move;
             value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
             ss->excludedMove = Move::none();
@@ -1299,8 +1303,8 @@ moves_loop:  // When in check, search starts here
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
                                  - (ss->ply > rootDepth) * 42;
 
-                extension =
-                  1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
+                extension = singularTrust + (value < singularBeta - doubleMargin)
+                          + (value < singularBeta - tripleMargin);
 
                 depth++;
             }
@@ -1337,6 +1341,13 @@ moves_loop:  // When in check, search starts here
             // if we are on a cutNode
             else if (ttData.value >= beta || cutNode)
                 extension = -3;
+
+            // The ttMove was expected to be singular, but the verification cleared
+            // singularBeta by less than half the margin the test demanded: the position
+            // is less forced than the TT bound assumes, though not enough for a
+            // multi-cut, so search it shallower.
+            else if (value - singularBeta < (ttData.value - singularBeta) / 2)
+                extension = -singularTrust;
         }
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
