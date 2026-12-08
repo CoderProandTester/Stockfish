@@ -1302,7 +1302,9 @@ moves_loop:  // When in check, search starts here
                 extension =
                   1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
 
-                depth++;
+                // One ply is a small adjustment for a critical node at high depth,
+                // so deepen the rest of the node two plies there.
+                depth += 1 + (depth >= 12);
             }
 
             // Multi-cut pruning
