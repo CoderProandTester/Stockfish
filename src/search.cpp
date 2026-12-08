@@ -385,8 +385,14 @@ bool Search::Worker::iterative_deepening() {
             // Reset aspiration window starting size
             delta     = 5 + threadIdx % 8 + std::abs(rootMoves[pvIdx].meanSquaredScore) / 11172;
             Value avg = rootMoves[pvIdx].averageScore;
-            alpha     = std::max(avg - delta, -VALUE_INFINITE);
-            beta      = std::min(avg + delta, VALUE_INFINITE);
+
+            // A last score far from the running average means that the score is
+            // unstable, so start with a wider window and re-search less often.
+            if (avg != -VALUE_INFINITE && rootMoves[pvIdx].previousScore != -VALUE_INFINITE)
+                delta += std::min(std::abs(rootMoves[pvIdx].previousScore - avg) / 8, 160);
+
+            alpha = std::max(avg - delta, -VALUE_INFINITE);
+            beta  = std::min(avg + delta, VALUE_INFINITE);
 
             seekMate = rootMoves[pvIdx].previousScore != -VALUE_INFINITE
                     && std::abs(rootMoves[pvIdx].previousScore) >= seekMateThreshold;
