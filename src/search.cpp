@@ -388,6 +388,31 @@ bool Search::Worker::iterative_deepening() {
             alpha     = std::max(avg - delta, -VALUE_INFINITE);
             beta      = std::min(avg + delta, VALUE_INFINITE);
 
+            // The root TT entry holds a bound from an earlier search of this
+            // position. When the entry is fresh and its value lies inside the
+            // window, narrow the window on the side the bound proves, keeping
+            // delta / 2 of margin so the search cannot fail on the bound itself.
+            // Mate, TB and stale entries are not used, and the window can never
+            // become empty.
+            if (pvIdx == 0 && rootPos.rule50_count() < 96)
+            {
+                const auto [ttHit, ttData, ttWriter] = tt.probe(rootPos.key());
+                (void) ttWriter;
+
+                const Value ttValue = ttData.value;
+
+                if (ttHit && ttData.depth >= std::max(1, rootDepth - 1) && is_valid(ttValue)
+                    && !is_decisive(ttValue) && ttValue > alpha && ttValue < beta)
+                {
+                    if ((ttData.bound & BOUND_LOWER) && ttValue - delta / 2 > alpha)
+                        alpha = std::min(ttValue - delta / 2, beta - 1);
+                    if ((ttData.bound & BOUND_UPPER) && ttValue + delta / 2 < beta)
+                        beta = std::max(ttValue + delta / 2, alpha + 1);
+
+                    assert(alpha < beta);
+                }
+            }
+
             seekMate = rootMoves[pvIdx].previousScore != -VALUE_INFINITE
                     && std::abs(rootMoves[pvIdx].previousScore) >= seekMateThreshold;
 
