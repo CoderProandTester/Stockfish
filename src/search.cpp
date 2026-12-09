@@ -1367,6 +1367,16 @@ moves_loop:  // When in check, search starts here
                 extension = -3;
         }
 
+        // Extend a recapture that recent results say is good. A recapture decides
+        // the material balance of the line, and the PV gains most from the extra
+        // ply. The history gate, the ply cap and the SEE test keep the cost low.
+        // The history threshold is the value SF17 used on this history scale.
+        if (extension == 0 && PvNode && capture && priorCapture && move.to_sq() == prevSq
+            && ss->ply < 2 * rootDepth
+            && capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES)) > 3994
+            && pos.see_ge(move, 0))
+            extension = 1;
+
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
         // Step 17. Make the move
