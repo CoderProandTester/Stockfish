@@ -1171,6 +1171,16 @@ moves_loop:  // When in check, search starts here
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
+    // The same shortcut on the low side of the window. An all node only needs a
+    // fail low, so a TT upper bound well below alpha proves the node without the
+    // move loop. The margin, the depth slack and the exclusions are the same as
+    // above, and PV, cut and in-check nodes keep the full search.
+    if (allNode && !ss->inCheck && is_valid(ttData.value) && (ttData.bound & BOUND_UPPER)
+        && ttData.depth >= depth - 4 && ttData.value <= alpha - 404
+        && !is_decisive(alpha) && !is_decisive(ttData.value) && !seekMate
+        && pos.rule50_count() < 96)
+        return alpha - 404;
+
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
