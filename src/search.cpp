@@ -167,6 +167,27 @@ bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
         && (ss - 2)->currentMove.from_sq() == (ss - 4)->currentMove.to_sq();
 }
 
+// True when the opponent attacks one of our non-pawn pieces and we cannot
+// defend it. Such a node is critical: we must find a defense, and a shallow
+// search often misses a quiet one.
+bool has_hanging_piece(const Position& pos, Color us) {
+
+    Bitboard targets = pos.threats_by(ALL_PIECES) & pos.pieces(us) & ~pos.pieces(PAWN)
+                     & ~pos.pieces(KING);
+
+    while (targets)
+    {
+        const Square   s         = pop_lsb(targets);
+        const Bitboard attackers = pos.attackers_to(s) & pos.pieces(~us);
+        const Bitboard defenders = pos.attackers_to(s) & pos.pieces(us);
+
+        if (attackers && !defenders)
+            return true;
+    }
+
+    return false;
+}
+
 }  // namespace
 
 Search::Worker::Worker(SharedState&                   sharedState,
@@ -803,6 +824,7 @@ Value Search::Worker::search(
     bool  givesCheck, improving, priorCapture, opponentWorsening;
     bool  capture, ttCapture;
     int   priorReduction;
+    bool  hangingPiece = false;
     Piece movedPiece;
 
     SearchedList capturesSearched;
@@ -1060,6 +1082,11 @@ Value Search::Worker::search(
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
     }
+
+    // A hanging piece makes this node critical. Check it only at low depth,
+    // where a quiet defense is easy to miss, to keep the cost bounded.
+    hangingPiece = !rootNode && !ss->inCheck && depth <= 4 && ss->ply < 2 * rootDepth
+                && has_hanging_piece(pos, us);
 
     // Step 10. Null move search with verification search
     if (cutNode
@@ -1366,6 +1393,11 @@ moves_loop:  // When in check, search starts here
             else if (ttData.value >= beta || cutNode)
                 extension = -3;
         }
+
+        // Extend a node where a piece of ours is hanging, so that a quiet
+        // defense is not missed.
+        if (hangingPiece && extension == 0 && !is_decisive(beta))
+            extension = 1;
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
