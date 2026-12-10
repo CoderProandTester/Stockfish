@@ -1507,6 +1507,12 @@ moves_loop:  // When in check, search starts here
         if (threads.stop.load(std::memory_order_relaxed))
             return VALUE_ZERO;
 
+        // If the TT move, our best guess, failed low, the node is likely bad for
+        // us. Search the remaining moves one ply shallower, mirroring the depth
+        // cut that the search already applies after an improvement.
+        if (!rootNode && move == ttData.move && value <= alpha && depth > 3 && depth < 12)
+            depth--;
+
         if (rootNode)
         {
             RootMove& rm = *std::find(rootMoves.begin(), rootMoves.end(), move);
