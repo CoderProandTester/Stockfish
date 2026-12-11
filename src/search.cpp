@@ -154,7 +154,8 @@ void update_all_stats(const Position& pos,
                       SearchedList&   quietsSearched,
                       SearchedList&   capturesSearched,
                       Depth           depth,
-                      Move            ttMove);
+                      Move            ttMove,
+                      int             surprise);
 
 // Detect shuffling moves in order to limit search explosions. This code was
 // added in #6447 as non-regression, and so its parameters should not be tuned.
@@ -165,6 +166,18 @@ bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
         return false;
     return move.from_sq() == (ss - 2)->currentMove.to_sq()
         && (ss - 2)->currentMove.from_sq() == (ss - 4)->currentMove.to_sq();
+}
+
+// How far the search result lies from what the static eval predicted, in units
+// of 12 centipawns and clamped to [-4, 4]. A node where the search disagrees
+// with the eval taught the move ordering something that the eval did not know,
+// so the histories should move further.
+int eval_surprise(const Stack* ss, Value value) {
+
+    if (ss->inCheck || !is_valid(ss->staticEval))
+        return 0;
+
+    return std::clamp(int(value - ss->staticEval) / 12, -4, 4);
 }
 
 }  // namespace
@@ -1637,10 +1650,15 @@ moves_loop:  // When in check, search starts here
     // we update the stats of searched moves.
     else if (bestMove)
     {
+        const int surprise = eval_surprise(ss, bestValue);
+
         update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched,
-                         depth + (!ss->inCheck && ss->staticEval <= bestValue), ttData.move);
+                         depth + (surprise > 0), ttData.move, surprise);
+
+        // A surprising node also says more about the quality of the TT move.
         if (!PvNode)
-            ttMoveHistory << (bestMove == ttData.move ? 948 : -786);
+            ttMoveHistory << (bestMove == ttData.move ? 948 : -786)
+                               + (bestMove == ttData.move ? 32 : -32) * surprise;
     }
 
     // Bonus for the prior quiet move that caused the fail low
@@ -2024,7 +2042,8 @@ void update_all_stats(const Position& pos,
                       SearchedList&   quietsSearched,
                       SearchedList&   capturesSearched,
                       Depth           depth,
-                      Move            ttMove) {
+                      Move            ttMove,
+                      int             surprise) {
 
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
     const Bitboard         threats        = pos.threats_by(ALL_PIECES);
@@ -2032,6 +2051,12 @@ void update_all_stats(const Position& pos,
     int bonus = std::min(133 * depth - 85, 1379) + 378 * (bestMove == ttMove)
               + 38 * (ss - 1)->statScore / 1024;
     int malus = std::min(968 * depth - 235, 2244);
+
+    // A large disagreement between the search and the static eval means that
+    // this node taught the ordering a lot, so the best move earns more and the
+    // refuted moves lose more.
+    bonus += 48 * surprise;
+    malus += 24 * surprise;
 
     // Important: don't remove the cast to a 64-bit number else the multiplication
     // can overflow on 32-bit platforms which would change the bench signature
