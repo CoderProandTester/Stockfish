@@ -219,8 +219,16 @@ ExtMove* MovePicker::generate_and_score() {
         const Piece     capturedPiece = pos.piece_on(to);
 
         if constexpr (Type == CAPTURES)
+        {
             m.value =
               capture_entry(*captureHistory, pos, move, threats) + 7 * PieceValue[capturedPiece];
+
+            // A promotion gains the promoted piece even when it captures
+            // nothing, so order it by the material it adds. A queen promotion
+            // is then almost as urgent as winning a queen.
+            if (m.type_of() == PROMOTION)
+                m.value += 7 * (PieceValue[m.promotion_type()] - PieceValue[PAWN]);
+        }
 
         else if constexpr (Type == QUIETS)
         {
@@ -246,6 +254,15 @@ ExtMove* MovePicker::generate_and_score() {
             // bonus for checks
             if ((pos.check_squares(pt) & to) && pos.see_ge(m, -75))
                 value += 16384;
+
+            // Promotions are scored here only as underpromotions, queen
+            // promotions belong to the capture stage, but they gain material
+            // in the same way. A pawn that reaches the seventh rank is one
+            // step from that gain and is ordered high for the same reason.
+            if (m.type_of() == PROMOTION)
+                value += 7 * (PieceValue[m.promotion_type()] - PieceValue[PAWN]);
+            else if (pt == PAWN && relative_rank(us, to) == RANK_7)
+                value += 7 * PieceValue[QUEEN] / 4;
 
             m.value = value;
         }
