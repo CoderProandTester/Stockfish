@@ -1448,15 +1448,25 @@ moves_loop:  // When in check, search starts here
             // (*Scaler) Shallower searches here don't scale well
             if (value > alpha)
             {
-                // Adjust full-depth search based on LMR results - if the result was
-                // good enough search deeper, if it was bad enough search shallower.
-                const bool doDeeperSearch    = d < newDepth && value > bestValue + 58;
-                const bool doShallowerSearch = value < bestValue + 8;
+                // A reduced search that beats beta by a wide margin has already
+                // settled this cut node. At a non-PV node only a bound is needed,
+                // so do not pay for the full-depth re-search to confirm it.
+                const bool trustReduction = !PvNode && !is_decisive(value) && !is_decisive(beta)
+                                         && value >= beta + 48;
 
-                newDepth += doDeeperSearch - doShallowerSearch;
+                if (!trustReduction)
+                {
+                    // Adjust full-depth search based on LMR results - if the result was
+                    // good enough search deeper, if it was bad enough search shallower.
+                    const bool doDeeperSearch    = d < newDepth && value > bestValue + 58;
+                    const bool doShallowerSearch = value < bestValue + 8;
 
-                if (newDepth > d)
-                    value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
+                    newDepth += doDeeperSearch - doShallowerSearch;
+
+                    if (newDepth > d)
+                        value =
+                          -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
+                }
 
                 // Post LMR continuation history updates
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1305);
