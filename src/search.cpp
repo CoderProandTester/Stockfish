@@ -1829,6 +1829,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
 
     Square prevSq = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
+    const Bitboard threats = pos.threats_by(ALL_PIECES);
 
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
@@ -1878,8 +1879,10 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             if (!capture)
                 continue;
 
-            // Do not search moves with bad enough SEE values
-            if (!pos.see_ge(move, -74))
+            // Positive capture history allows promising sacrifices to survive SEE pruning.
+            const int captHist  = capture_entry(captureHistory, pos, move, threats);
+            const int seeMargin = std::clamp(captHist * 33 / 1024, 0, 256);
+            if (!pos.see_ge(move, -74 - seeMargin))
                 continue;
         }
 
