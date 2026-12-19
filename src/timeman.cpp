@@ -120,7 +120,18 @@ void TimeManagement::init(Search::LimitsType& limits,
     {
         // Extra time according to timeLeft
         if (originalTimeAdjust < 0)
-            originalTimeAdjust = 0.3272 * std::log10(double(timeLeft) / scaleFactor) - 0.4141;
+        {
+            // Use the time in milliseconds, also when the nodestime option is
+            // enabled, so the adjustment is the same on every time scale.
+            const double timeInMs = double(timeLeft) / scaleFactor;
+
+            // Never take the logarithm of a value below 10 ms, and keep the
+            // adjust factor in a safe range: above zero so very short games
+            // still get a usable move time, and capped so very long games do
+            // not spend too large a share of the remaining time.
+            const double logTime = std::log10(std::max(timeInMs, 10.0));
+            originalTimeAdjust   = std::clamp(0.3272 * logTime - 0.4141, 0.15, 1.15);
+        }
 
         // Calculate time constants based on current time left.
         double logTimeInSec = std::log10(scaledTime / 1000.0);
