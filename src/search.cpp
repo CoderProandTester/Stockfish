@@ -97,6 +97,42 @@ const std::array<int, MAX_MOVES> reductions = [] {
     return table;
 }();
 
+// 64 * log2(n) for n >= 1
+int log2_64(u64 n) {
+    assert(n >= 1);
+    const int m = msb(n);
+    return 64 * m + int((n << (63 - m)) >> 57 & 63);
+}
+
+// Typical log2 tree size of a search of depth d, in 1/64 log2 units,
+// and the typical spread around it. A smaller tree means a forced position.
+struct TreeSizeModel {
+    int expected;
+    int spread;
+};
+
+TreeSizeModel tree_size_model(Depth d) {
+    return {62 + 186 * d / (d + 6), 33 + 204 * d / (d + 6)};
+}
+
+// Signed measure of how much a search tree differs from the typical size for
+// its depth, in units of the typical spread. Negative means a small tree.
+// The node count is noisy at shallow depths, so cap the signal and trust it
+// less there.
+int search_surprise(u64 nodesBefore, u64 nodesAfter, Depth d) {
+    const TreeSizeModel model = tree_size_model(d);
+    const int           raw   = (log2_64(nodesAfter - nodesBefore + 1) - model.expected) * 64
+                    / model.spread;
+    return std::clamp(raw, -128, 128) * d / (d + 2);
+}
+
+// Adjust the double and triple extension margins of the singular search from
+// the size of the excluded search tree.
+void adjust_singular_margins(int& doubleMargin, int& tripleMargin, int surprise, Depth d) {
+    doubleMargin += surprise * 80 / 64 + 2 - 131 * d / (d + 3);
+    tripleMargin += surprise * 65 / 64 + 1 - 63 * d / (d + 5);
+}
+
 // (*Scalers):
 // The values with Scaler asterisks have proven non-linear scaling.
 // They are optimized to time controls of 180 + 1.8 and longer,
@@ -1377,6 +1413,7 @@ moves_loop:  // When in check, search starts here
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
+            const u64 nodesBefore = nodes;
             value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
             ss->excludedMove = Move::none();
 
@@ -1387,6 +1424,14 @@ moves_loop:  // When in check, search starts here
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
                                  - (ss->ply > rootDepth) * 42;
+
+                // Compare the size of the singular search tree with the size
+                // expected for its depth. A smaller tree means the position is
+                // very singular, so double and triple extensions become more
+                // likely, and the other way round.
+                const int sd       = singularDepth;
+                const int surprise = search_surprise(nodesBefore, nodes, sd);
+                adjust_singular_margins(doubleMargin, tripleMargin, surprise, sd);
 
                 extension =
                   1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
