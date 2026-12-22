@@ -1176,9 +1176,10 @@ Value Search::Worker::search(
     improving |= ss->staticEval >= beta;
 
     // Step 11. Internal iterative reductions
-    // At sufficient depth, reduce depth for PV/Cut nodes without a TTMove.
+    // At sufficient depth, reduce depth for PV/Cut nodes without a TTMove
+    // or with a much shallower TT entry.
     // (*Scaler) Making IIR more aggressive scales poorly.
-    if (!allNode && depth >= 6 && !ttData.move)
+    if (!rootNode && !allNode && depth >= 6 && (!ttData.move || ttData.depth + 4 < depth))
         depth--;
 
     // Step 12. ProbCut
