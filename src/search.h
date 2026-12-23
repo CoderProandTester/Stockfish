@@ -54,6 +54,9 @@ class TranspositionTable;
 class ThreadPool;
 class OptionsMap;
 
+// Clears learned per-position evaluation calibration.
+void clear_eval_calibration();
+
 namespace Eval::NNUE {
 class Network;
 }

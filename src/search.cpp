@@ -123,6 +123,96 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
     return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
 }
 
+// Online, per-position calibration of the NNUE evaluation, learned while
+// searching. A searched score below the evaluation lowers it, a score above
+// raises it, and a score equal to it changes nothing.
+//
+// Exact PV scores are strong evidence and are weighted by search depth. Bound
+// scores from cut and fail-low nodes only give a direction and are added with
+// a small clipped weight. The learned residual is averaged per position and
+// shrunk toward zero until enough evidence supports the correction.
+constexpr int CalibrationBits          = 18;
+constexpr int CalibrationSize          = 1 << CalibrationBits;
+constexpr int CalibrationDeadband      = 12;   // internal units, 208 ~ 1 pawn
+constexpr int CalibrationMaxError      = 200;  // exact scores beyond this are skipped
+constexpr int CalibrationBoundError    = 64;   // clip for bound observations
+constexpr int CalibrationMaxCorrection = 96;
+constexpr int CalibrationMaxWeight     = 128;
+constexpr int CalibrationShrink        = 32;
+
+// One atomic word per entry: signature of the position key, mean residual and
+// confidence weight. A single atomic access gives a consistent entry.
+std::array<std::atomic<u64>, CalibrationSize> calibrationTable;
+
+usize calibration_index(Key key) {
+    return usize(key ^ (key >> CalibrationBits)) & (CalibrationSize - 1);
+}
+
+u64 calibration_pack(Key key, int mean, int weight) {
+    return (u64(u32(key >> 32)) << 32) | (u64(u16(i16(mean))) << 16) | u64(u16(weight));
+}
+
+bool calibration_match(u64 data, Key key) { return u32(data >> 32) == u32(key >> 32); }
+
+// Returns the calibrated evaluation for a position.
+Value calibrate_eval(Key key, Value rawEval) {
+    if (rawEval == VALUE_NONE || key == 0)
+        return rawEval;
+
+    const u64 data = calibrationTable[calibration_index(key)].load(std::memory_order_relaxed);
+    if (!calibration_match(data, key))
+        return rawEval;
+
+    const int mean       = i16(u16(data >> 16));
+    const int weight     = int(u16(data));
+    const int correction = std::clamp(mean * weight / (weight + CalibrationShrink),
+                                      -CalibrationMaxCorrection, CalibrationMaxCorrection);
+
+    return std::clamp(rawEval + correction, VALUE_TB_LOSS_IN_MAX_PLY + 1,
+                      VALUE_TB_WIN_IN_MAX_PLY - 1);
+}
+
+// Adds one observation of searchValue minus currentEval for a position.
+void learn_eval_calibration(Key key, Value currentEval, Value searchValue, Depth depth, bool exact) {
+    if (key == 0 || !is_valid(currentEval) || is_decisive(currentEval) || is_decisive(searchValue))
+        return;
+
+    const int delta = int(searchValue) - int(currentEval);
+    if (std::abs(delta) <= CalibrationDeadband)
+        return;
+
+    int error     = 0;
+    int obsWeight = 0;
+    if (exact)
+    {
+        if (std::abs(delta) > CalibrationMaxError)
+            return;
+        error     = delta;
+        obsWeight = std::clamp(int(depth), 1, 16);
+    }
+    else
+    {
+        error     = std::clamp(delta, -CalibrationBoundError, CalibrationBoundError);
+        obsWeight = 1;
+    }
+
+    auto&     slot = calibrationTable[calibration_index(key)];
+    const u64 old  = slot.load(std::memory_order_relaxed);
+
+    int mean   = 0;
+    int weight = 0;
+    if (calibration_match(old, key))
+    {
+        mean   = i16(u16(old >> 16));
+        weight = int(u16(old));
+    }
+
+    const int newMean   = (mean * weight + error * obsWeight) / (weight + obsWeight);
+    const int newWeight = std::min(weight + obsWeight, CalibrationMaxWeight);
+
+    slot.store(calibration_pack(key, newMean, newWeight), std::memory_order_relaxed);
+}
+
 // Add correctionHistory value to raw staticEval and guarantee evaluation
 // does not hit the tablebase range.
 Value to_corrected_static_eval(const Value v, const int cv) {
@@ -296,6 +386,11 @@ void promote_best_tb_move(RootMoves& rootMoves, const usize pvIdx, const bool st
 }
 
 }  // namespace
+
+void clear_eval_calibration() {
+    for (auto& e : calibrationTable)
+        e.store(0, std::memory_order_relaxed);
+}
 
 Search::Worker::Worker(SharedState&                   sharedState,
                        std::unique_ptr<SearchManager> sm,
@@ -950,7 +1045,8 @@ Value Search::Worker::search(
     {
         // Never assume anything about values stored in TT
         unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
-        ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval       = to_corrected_static_eval(
+          calibrate_eval(posKey, unadjustedStaticEval), correctionValue);
         // ttValue can be used as a better position evaluation
         eval = supports_eval_adjustment(ttData, ss->staticEval) ? ttData.value : ss->staticEval;
 
@@ -1224,6 +1320,8 @@ Value Search::Worker::search(
     }
 
 moves_loop:  // When in check, search starts here
+
+    const Value alphaStart = alpha;
 
     // Step 13. A small ProbCut idea
     probCutBeta = beta + 404;
@@ -1718,6 +1816,14 @@ moves_loop:  // When in check, search starts here
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
+
+        // Learn per-position evaluation calibration from the same residual.
+        if (!excludedMove && (!rootNode || !pvIdx))
+        {
+            const bool exact = PvNode && bestMove && bestValue > alphaStart && bestValue < beta
+                            && !is_decisive(bestValue);
+            learn_eval_calibration(posKey, ss->staticEval, bestValue, depth, exact);
+        }
     }
 
     // The search is now complete
@@ -1798,7 +1904,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
         // Never assume anything about values stored in TT
         unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
-        ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval       = to_corrected_static_eval(
+          calibrate_eval(posKey, unadjustedStaticEval), correctionValue);
 
         // ttValue can be used as a better position evaluation
         bestValue = supports_eval_adjustment(ttData, ss->staticEval) && !is_decisive(ttData.value)
