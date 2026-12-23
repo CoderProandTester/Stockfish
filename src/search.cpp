@@ -123,6 +123,69 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
     return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
 }
 
+// Online, per-position calibration of the NNUE evaluation, learned while
+// searching. A searched score below the evaluation lowers it, a score above
+// raises it, and a score equal to it changes nothing.
+constexpr int CalibrationBits = 17;
+constexpr int CalibrationSize = 1 << CalibrationBits;
+
+struct CalibrationEntry {
+    // Racy access between threads is intentional, as in the transposition table.
+    std::atomic<Key> key{0};
+    std::atomic<int> correction{0};
+    std::atomic<int> weight{0};
+};
+
+std::array<CalibrationEntry, CalibrationSize> calibrationTable;
+
+usize calibration_index(Key key) {
+    return usize(key ^ (key >> CalibrationBits)) & (CalibrationSize - 1);
+}
+
+Value calibrate_eval(Key key, Value rawEval) {
+    if (rawEval == VALUE_NONE || key == 0)
+        return rawEval;
+
+    auto& e = calibrationTable[calibration_index(key)];
+    if (e.key.load(std::memory_order_relaxed) != key)
+        return rawEval;
+
+    const int correction = e.correction.load(std::memory_order_relaxed);
+    return std::clamp(rawEval + correction, VALUE_TB_LOSS_IN_MAX_PLY + 1,
+                      VALUE_TB_WIN_IN_MAX_PLY - 1);
+}
+
+void learn_eval_calibration(Key key, Value currentEval, Value searchValue, Depth depth) {
+    if (key == 0 || !is_valid(currentEval) || is_decisive(currentEval)
+        || is_decisive(searchValue))
+        return;
+
+    const int delta = int(searchValue) - int(currentEval);
+    if (std::abs(delta) <= 12)
+        return;
+
+    const int error      = std::clamp(delta, -512, 512);
+    const int depthScale = std::clamp(int(depth), 1, 8);
+
+    auto& e = calibrationTable[calibration_index(key)];
+    int   correction = 0;
+    int   weight     = 0;
+    if (e.key.load(std::memory_order_relaxed) == key)
+    {
+        correction = e.correction.load(std::memory_order_relaxed);
+        weight     = e.weight.load(std::memory_order_relaxed);
+    }
+
+    int step = error * depthScale / (16 * (weight + 1));
+    if (step == 0)
+        step = error > 0 ? 1 : -1;
+
+    // Store the payload before the key, as in the transposition table.
+    e.correction.store(std::clamp(correction + step, -240, 240), std::memory_order_relaxed);
+    e.weight.store(std::min(weight + 1, 15), std::memory_order_relaxed);
+    e.key.store(key, std::memory_order_relaxed);
+}
+
 // Add correctionHistory value to raw staticEval and guarantee evaluation
 // does not hit the tablebase range.
 Value to_corrected_static_eval(const Value v, const int cv) {
@@ -296,6 +359,15 @@ void promote_best_tb_move(RootMoves& rootMoves, const usize pvIdx, const bool st
 }
 
 }  // namespace
+
+void clear_eval_calibration() {
+    for (auto& e : calibrationTable)
+    {
+        e.key.store(0, std::memory_order_relaxed);
+        e.correction.store(0, std::memory_order_relaxed);
+        e.weight.store(0, std::memory_order_relaxed);
+    }
+}
 
 Search::Worker::Worker(SharedState&                   sharedState,
                        std::unique_ptr<SearchManager> sm,
@@ -950,7 +1022,8 @@ Value Search::Worker::search(
     {
         // Never assume anything about values stored in TT
         unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
-        ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval       = to_corrected_static_eval(
+          calibrate_eval(pos.key(), unadjustedStaticEval), correctionValue);
         // ttValue can be used as a better position evaluation
         eval = supports_eval_adjustment(ttData, ss->staticEval) ? ttData.value : ss->staticEval;
 
@@ -1718,6 +1791,7 @@ moves_loop:  // When in check, search starts here
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
+        learn_eval_calibration(pos.key(), ss->staticEval, bestValue, depth);
     }
 
     // The search is now complete
@@ -1798,7 +1872,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
         // Never assume anything about values stored in TT
         unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
-        ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval       = to_corrected_static_eval(
+          calibrate_eval(pos.key(), unadjustedStaticEval), correctionValue);
 
         // ttValue can be used as a better position evaluation
         bestValue = supports_eval_adjustment(ttData, ss->staticEval) && !is_decisive(ttData.value)
