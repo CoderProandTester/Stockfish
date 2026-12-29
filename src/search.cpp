@@ -1457,8 +1457,8 @@ moves_loop:  // When in check, search starts here
             if ((ss + 1)->cutoffCnt > 1)
                 r += 257 + 1061 * ((ss + 1)->cutoffCnt > 2) + 1154 * allNode;
 
-            // For first picked move (ttMove) reduce reduction
-            else if (move == ttData.move)
+            // For first picked move (ttMove) reduce reduction, also after child fail-highs
+            if (move == ttData.move)
                 r -= 1909;
 
             if (capture)
