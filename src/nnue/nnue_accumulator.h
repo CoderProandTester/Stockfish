@@ -51,7 +51,11 @@ struct alignas(CacheLineSize) Accumulator {
 // efficiently update the accumulator, instead of rebuilding it from scratch.
 // This idea was first described by Luecx (author of Koivisto) and
 // is commonly referred to as "Finny Tables".
+// We extend it with a pawn-structure bucket so that different pawn structures
+// at the same king square can each have their own cached threat accumulation.
 struct AccumulatorCaches {
+    static constexpr int PawnBuckets = 4;
+
     template<typename Network>
     AccumulatorCaches(const Network& network) {
         clear(network);
@@ -61,6 +65,7 @@ struct AccumulatorCaches {
         std::array<BiasType, L1>     accumulation;
         std::array<Piece, SQUARE_NB> pieces;
         Bitboard                     pieceBB;
+        Key                          pawnKey = 0;
 
         // To initialize a refresh entry, we set all its bitboards empty,
         // so we put the biases in the accumulation, without any weights on top
@@ -76,13 +81,15 @@ struct AccumulatorCaches {
         for (auto& entries2D : entries)
             for (auto& entries1D : entries2D)
                 for (auto& entry : entries1D)
-                    entry.clear(network.featureTransformer.biases);
+                    for (auto& bucket : entry)
+                        bucket.clear(network.featureTransformer.biases);
     }
 
     auto&       operator[](int psqBlock) { return entries[psqBlock]; }
     const auto& operator[](int psqBlock) const { return entries[psqBlock]; }
 
-    std::array<std::array<std::array<Entry, COLOR_NB>, SQUARE_NB>, PSQFeatureSet::NumBlocks>
+    // [psqBlock][kingSquare][color][pawnBucket]
+    std::array<std::array<std::array<std::array<Entry, PawnBuckets>, COLOR_NB>, SQUARE_NB>, PSQFeatureSet::NumBlocks>
       entries;
 };
 

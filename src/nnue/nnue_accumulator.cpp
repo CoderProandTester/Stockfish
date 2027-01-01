@@ -715,7 +715,18 @@ void update_cache_entry(AccumulatorCaches::Entry&           entry,
                         Square                              ksq,
                         const std::array<Piece, SQUARE_NB>& pieces,
                         Bitboard                            pieceBB,
-                        const WeightType*                   weights) {
+                        const WeightType*                   weights,
+                        const std::array<BiasType, L1>&     biases,
+                        Key                                 pawnKey) {
+    // If pawn structure changed, we need a full refresh
+    if (entry.pawnKey != pawnKey)
+    {
+        entry.pawnKey = pawnKey;
+        entry.pieceBB = 0;
+        std::memset(entry.pieces.data(), 0, sizeof(Piece) * SQUARE_NB);
+        entry.accumulation = biases;
+    }
+
     const Bitboard changedBB = get_changed_pieces(entry.pieces, pieces);
     if (!changedBB)
         return;
@@ -793,11 +804,16 @@ void update_accumulator_refresh_cache(Color                     perspective,
 
     const int    psqBlock   = PSQFeatureSet::block(pos, perspective);
     const Square ksq        = pos.square<KING>(perspective);
-    auto&        entry      = cache[psqBlock][ksq][perspective];
+    auto&        entry      = cache[psqBlock][ksq][perspective][0];
     const auto*  thrWeights = featureTransformer.threatAndPpWeights.data();
 
+    // Compute pawn structure key from pawn bitboard for this perspective
+    const Bitboard pawnBB = pos.pieces(make_piece(perspective, PAWN));
+    const Key    pawnKey = static_cast<Key>(pawnBB);
+
     update_cache_entry(entry, perspective, ksq, pos.piece_array(), pos.pieces(),
-                       featureTransformer.psq_weights(psqBlock));
+                       featureTransformer.psq_weights(psqBlock),
+                       featureTransformer.biases, pawnKey);
 
     RowLists lists;
     ThreatFeatureSet::list_active_rows(perspective, pos, thrWeights, lists);
@@ -857,13 +873,19 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
     Bitboard previousPieceBB = pieceBB;
     undo_dirty_piece(dirtyPiece, previousPieces, previousPieceBB);
 
-    auto& oldEntry = cache[oldBlock][oldKsq][perspective];
-    auto& newEntry = cache[psqBlock][ksq][perspective];
+    auto& oldEntry = cache[oldBlock][oldKsq][perspective][0];
+    auto& newEntry = cache[psqBlock][ksq][perspective][0];
+
+    // Compute pawn structure key from pawn bitboard for this perspective
+    const Bitboard pawnBB = pos.pieces(make_piece(perspective, PAWN));
+    const Key    pawnKey = static_cast<Key>(pawnBB);
 
     update_cache_entry(oldEntry, perspective, oldKsq, previousPieces, previousPieceBB,
-                       featureTransformer.psq_weights(oldBlock));
+                       featureTransformer.psq_weights(oldBlock),
+                       featureTransformer.biases, pawnKey);
     update_cache_entry(newEntry, perspective, ksq, pieces, pieceBB,
-                       featureTransformer.psq_weights(psqBlock));
+                       featureTransformer.psq_weights(psqBlock),
+                       featureTransformer.biases, pawnKey);
 
     // Changing the threats and pp features of the old accumulator gives all the threats and pp
     // weights that we need
