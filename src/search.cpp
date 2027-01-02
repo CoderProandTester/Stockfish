@@ -1288,7 +1288,8 @@ moves_loop:  // When in check, search starts here
         // Calculate new depth for this move
         newDepth = depth - 1;
 
-        int r = reduction(improving, depth, moveCount);
+        int r = reduction(improving, depth, moveCount, ss->staticEval,
+                          pos.non_pawn_material(), pos.count<ALL_PIECES>());
 
         // Decrease reduction for PvNodes
         if (PvNode)
@@ -1968,9 +1969,46 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     return bestValue;
 }
 
-int Search::Worker::reduction(bool i, Depth d, int mn) const {
+int Search::Worker::reduction(bool i, Depth d, int mn, Value staticEval, int nonPawnMaterial, int pieceCount) const {
     const unsigned reductionScale = reductions[d] * reductions[mn];
-    return reductionScale + !i * reductionScale * 193 / 512 + 961;
+    int r = reductionScale + !i * reductionScale * 193 / 512 + 961;
+
+    // Context-aware LMR adjustments
+    // Game phase: reduce less in endgames (less material)
+    // nonPawnMaterial is in centipawns (approx), pieceCount includes pawns
+    if (pieceCount < 16)  // Endgame
+    {
+        // Scale reduction down as material decreases
+        int phaseScale = std::max(128, 256 - (16 - pieceCount) * 12);
+        r = r * phaseScale / 256;
+    }
+    else if (pieceCount > 28)  // Opening/early middlegame
+    {
+        // Slightly increase reduction when many pieces on board
+        r = r * 272 / 256;
+    }
+
+    // Static evaluation adjustment
+    // When eval is very high (winning), reduce less to find the win
+    // When eval is very low (losing), reduce more since opponent has good replies
+    if (staticEval != VALUE_NONE && !is_decisive(staticEval))
+    {
+        int evalCp = staticEval / 100;  // Convert to approximate centipawns
+        if (evalCp > 300)  // Winning
+            r = r * 240 / 256;
+        else if (evalCp < -300)  // Losing
+            r = r * 272 / 256;
+    }
+
+    // Non-pawn material adjustment
+    // Less non-pawn material -> more tactical -> reduce less
+    if (nonPawnMaterial < 6000)  // Low material (roughly < 2 rooks + 2 minors)
+    {
+        int materialScale = std::max(200, 256 - (6000 - nonPawnMaterial) / 30);
+        r = r * materialScale / 256;
+    }
+
+    return r;
 }
 
 // elapsed() returns the time elapsed since the search started. If the
